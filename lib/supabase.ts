@@ -33,6 +33,17 @@ export function currentMonth(): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
 }
 
+/**
+ * Given: a month as "YYYY-MM".
+ * Approach: return the first day of the following month, so a month is queried
+ * as the half-open range [YYYY-MM-01, next month's 01). A "-31" upper bound
+ * would be an invalid date in short months and Postgres would reject it.
+ */
+export function firstOfNextMonth(month: string): string {
+  const [y, m] = month.split('-').map(Number);
+  return m === 12 ? `${y + 1}-01-01` : `${y}-${String(m + 1).padStart(2, '0')}-01`;
+}
+
 // ─── Expenses ─────────────────────────────────────────────────────────────────
 
 export async function fetchExpensesByMonth(
@@ -44,7 +55,7 @@ export async function fetchExpensesByMonth(
     .select('*')
     .eq('user_id', userId)
     .gte('date', `${month}-01`)
-    .lte('date', `${month}-31`)
+    .lt('date', firstOfNextMonth(month))
     .order('date', { ascending: false });
   if (error) throw error;
   return data ?? [];
