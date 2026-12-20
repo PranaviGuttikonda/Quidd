@@ -135,7 +135,7 @@ export default function SignupScreen() {
     );
 
     setLoading(true);
-    const { data, error } = await supabase.auth.signUp({
+    const { error } = await supabase.auth.signUp({
       email: email.trim(),
       password,
       options: {
@@ -150,14 +150,7 @@ export default function SignupScreen() {
       return;
     }
 
-    // Insert profile row
-    if (data.user) {
-      await supabase.from('profiles').upsert({
-        id: data.user.id,
-        name: name.trim(),
-        currency: 'INR',
-      });
-    }
+    // The profile row is created by the on_auth_user_created database trigger.
 
     confirmHaptic();
     Alert.alert(
