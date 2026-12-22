@@ -1,6 +1,6 @@
 import { createClient } from '@supabase/supabase-js';
 import { Platform } from 'react-native';
-import { Expense, Budget, UserProfile } from '@/types';
+import { Expense, Budget, UserProfile, BillRow } from '@/types';
 
 const supabaseUrl = process.env.EXPO_PUBLIC_SUPABASE_URL!;
 const supabaseAnonKey = process.env.EXPO_PUBLIC_SUPABASE_ANON_KEY!;
@@ -129,4 +129,30 @@ export async function fetchProfile(userId: string): Promise<UserProfile | null> 
     .single();
   if (error) return null;
   return data;
+}
+// ─── Month plan ───────────────────────────────────────────────────────────────
+
+export async function updateMonthPlan(
+  userId: string,
+  plan: { monthly_income: number; savings_goal: number }
+): Promise<UserProfile> {
+  const { data, error } = await supabase
+    .from('profiles')
+    .update(plan)
+    .eq('id', userId)
+    .select()
+    .single();
+  if (error) throw error;
+  return data;
+}
+
+export async function fetchBills(userId: string): Promise<BillRow[]> {
+  const { data, error } = await supabase
+    .from('bills')
+    .select('*')
+    .eq('user_id', userId)
+    .eq('active', true)
+    .order('due_day');
+  if (error) throw error;
+  return data ?? [];
 }

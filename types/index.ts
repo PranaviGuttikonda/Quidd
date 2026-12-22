@@ -71,6 +71,19 @@ export interface UserProfile {
   name: string | null;
   avatar_url: string | null;
   currency: string;       // default "INR"
+  monthly_income: number;
+  savings_goal: number;
+  created_at: string;
+}
+
+export interface BillRow {
+  id: string;
+  user_id: string;
+  name: string;
+  amount: number;
+  due_day: number;         // 1-31
+  last_paid_month: string | null; // "YYYY-MM"
+  active: boolean;
   created_at: string;
 }
 

@@ -59,7 +59,7 @@ async function as<T>(id: string | null, fn: () => Promise<T>): Promise<T> {
   }
 }
 
-const rows = async (sql: string, params: unknown[] = []) => (await db.query(sql, params)).rows;
+const rows = async (sql: string, params: unknown[] = []) => (await db.query<any>(sql, params)).rows;
 
 async function addExpense(amount = 250, date = '2026-12-20') {
   return rows(

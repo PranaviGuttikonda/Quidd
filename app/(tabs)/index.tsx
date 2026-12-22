@@ -1,400 +1,220 @@
-import { useEffect, useRef } from 'react';
+import { useMemo, useState } from 'react';
 import {
-  View,
-  Text,
-  StyleSheet,
-  ScrollView,
-  Pressable,
   ActivityIndicator,
+  KeyboardAvoidingView,
+  Platform,
+  Pressable,
+  RefreshControl,
+  ScrollView,
+  StyleSheet,
+  Text,
+  View,
 } from 'react-native';
-import Animated, {
-  useSharedValue,
-  useAnimatedStyle,
-  useDerivedValue,
-  withSpring,
-  withTiming,
-  useAnimatedProps,
-} from 'react-native-reanimated';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { router } from 'expo-router';
-import { Ionicons } from '@expo/vector-icons';
+import { Feather } from '@expo/vector-icons';
+import * as Haptics from 'expo-haptics';
 
-import FloatingBlobs from '@/components/FloatingBlobs';
-import ExpenseCard from '@/components/ExpenseCard';
+import { Aura } from '@/components/home/Aura';
+import { MonthCard } from '@/components/home/MonthCard';
+import { AffordSection } from '@/components/home/AffordSection';
+import { DraftCard } from '@/components/home/DraftCard';
+import { Composer } from '@/components/home/Composer';
+import { SetupCard } from '@/components/home/SetupCard';
+import { HomeMenu } from '@/components/home/HomeMenu';
+import { useIsDark } from '@/hooks/useTheme';
+import { useMonthPlan } from '@/hooks/useMonthPlan';
 import { useAuthStore } from '@/store/useAuthStore';
 import { useExpenseStore } from '@/store/useExpenseStore';
-import { useTheme, useIsDark } from '@/hooks/useTheme';
-import { getDailyTip } from '@/lib/gemini';
-import { useEffect as useEffectOnce, useState } from 'react';
+import { updateMonthPlan } from '@/lib/supabase';
+import { parseExpense } from '@/lib/parseExpense';
+import { canAfford, monthBars, restingMood, snapshot } from '@/lib/monthPlan';
+import { fromMinor, daysInMonth, parseDay } from '@/lib/spendable';
+import { Category } from '@/types';
+import { font, palette, type } from '@/theme/quidd';
 
-// Animated text for the ₹ counter
-const AnimatedText = Animated.createAnimatedComponent(Text);
+const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+const AMOUNTS = [500, 1200, 3000, 15000];
+const inr = (v: number) => (v < 0 ? '−₹' : '₹') + Math.abs(Math.round(v)).toLocaleString('en-IN');
 
-function AnimatedAmount({ amount, currency = '₹', isDark }: { amount: number; currency?: string; isDark: boolean }) {
-  const animatedValue = useSharedValue(0);
+export default function Home() {
+  const dark = useIsDark();
+  const insets = useSafeAreaInsets();
+  const { userId, input, hasPlan, profileLoaded, loading, error, refresh } = useMonthPlan();
+  const profile = useAuthStore((s) => s.profile);
+  const setProfile = useAuthStore((s) => s.setProfile);
+  const addExpense = useExpenseStore((s) => s.addExpense);
 
-  useEffect(() => {
-    animatedValue.value = withSpring(amount, { damping: 22, stiffness: 180 });
-  }, [amount]);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [picked, setPicked] = useState<number | null>(null);
+  const [text, setText] = useState('');
+  const [categoryOverride, setCategoryOverride] = useState<Category | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
-  // We use a JS-driven counter here for simplicity + cross-platform compat
-  const [displayed, setDisplayed] = useState(0);
-  const rafRef = useRef<any>(null);
+  const draft = useMemo(() => parseExpense(text), [text]);
+  const category = categoryOverride ?? draft?.category ?? 'other';
+  const now = useMemo(() => snapshot(input), [input]);
+  const considering = draft?.amount ?? picked ?? 0;
+  const afford = useMemo(() => (considering > 0 ? canAfford(input, considering) : null), [input, considering]);
+  const chart = useMemo(() => monthBars(input, considering), [input, considering]);
 
-  useEffect(() => {
-    const start = displayed;
-    const end = amount;
-    const duration = 600;
-    const startTime = Date.now();
+  const mood = afford?.mood ?? restingMood(now);
+  const p = palette(mood, dark);
 
-    const tick = () => {
-      const elapsed = Date.now() - startTime;
-      const progress = Math.min(elapsed / duration, 1);
-      // Ease out cubic
-      const eased = 1 - Math.pow(1 - progress, 3);
-      setDisplayed(Math.round(start + (end - start) * eased));
-      if (progress < 1) rafRef.current = requestAnimationFrame(tick);
-    };
+  const { year, month, day } = parseDay(input.today);
+  const daysLeft = daysInMonth(year, month) - day + 1;
+  const leftToday = fromMinor(now.leftToday);
+  const hero = draft && afford ? afford.leftTodayAfter : leftToday;
 
-    rafRef.current = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafRef.current);
-  }, [amount]);
-
-  return (
-    <Text style={[styles.totalAmount, { color: isDark ? '#f0f0ff' : '#1a0800' }]}>
-      {currency}{displayed.toLocaleString('en-IN')}
-    </Text>
-  );
-}
-
-export default function Dashboard() {
-  const isDark = useIsDark();
-  const theme = useTheme();
-  const { session } = useAuthStore();
-  const { expenses, loading, fetchForMonth, totalSpent, spentByCategory } = useExpenseStore();
-  const [aiTip, setAiTip] = useState<string | null>(null);
-  const [currentMonth, setCurrentMonth] = useState(() => {
-    const d = new Date();
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
-  });
-
-  const userId = session?.user?.id;
-
-  useEffect(() => {
-    if (userId) fetchForMonth(userId, currentMonth);
-  }, [userId, currentMonth]);
-
-  // Fetch AI tip once data loads
-  useEffect(() => {
-    if (expenses.length === 0) return;
-    const breakdown = spentByCategory();
-    const topCat = Object.entries(breakdown).sort((a, b) => b[1] - a[1])[0]?.[0] ?? 'food';
-    getDailyTip(totalSpent(), topCat)
-      .then(setAiTip)
-      .catch(() => setAiTip(null));
-  }, [expenses.length]);
-
-  const recentExpenses = expenses.slice(0, 5);
-  const spent = totalSpent();
-
-  const monthLabel = new Date(currentMonth + '-01').toLocaleDateString('en-IN', {
-    month: 'long',
-    year: 'numeric',
-  });
-
-  const goToPrevMonth = () => {
-    const [y, m] = currentMonth.split('-').map(Number);
-    const prev = m === 1
-      ? `${y - 1}-12`
-      : `${y}-${String(m - 1).padStart(2, '0')}`;
-    setCurrentMonth(prev);
+  const onText = (v: string) => {
+    setText(v);
+    setCategoryOverride(null);
+    setSaveError(null);
+    if (v) setPicked(null);
   };
 
-  const goToNextMonth = () => {
-    const [y, m] = currentMonth.split('-').map(Number);
-    const now = new Date();
-    const nowStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
-    if (currentMonth >= nowStr) return;
-    const next = m === 12
-      ? `${y + 1}-01`
-      : `${y}-${String(m + 1).padStart(2, '0')}`;
-    setCurrentMonth(next);
+  const save = async () => {
+    if (!draft || !userId) return;
+    setSaving(true);
+    setSaveError(null);
+    try {
+      await addExpense({
+        user_id: userId,
+        amount: draft.amount,
+        category,
+        description: draft.description,
+        note: null,
+        date: input.today,
+        mood: null,
+        recurring: false,
+      });
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      setText('');
+      setCategoryOverride(null);
+    } catch (e: any) {
+      setSaveError(e?.message ?? 'Could not save. Try again.');
+    } finally {
+      setSaving(false);
+    }
   };
 
+  const saveMonthPlan = async (income: number, savings: number) => {
+    if (!userId) return;
+    const updated = await updateMonthPlan(userId, { monthly_income: income, savings_goal: savings });
+    setProfile(updated);
+  };
+
+  const initial = (profile?.name?.trim()?.[0] ?? 'Q').toUpperCase();
+
   return (
-    <View style={[styles.root, { backgroundColor: isDark ? '#0a0a1a' : '#fff8f0' }]}>
-      {/* Floating blobs — dashboard only */}
-      <FloatingBlobs variant={isDark ? 'dark' : 'light'} />
+    <View style={[styles.screen, { backgroundColor: p.bg }]}>
+      <Aura p={p} />
 
       <ScrollView
-        style={styles.scroll}
-        contentContainerStyle={styles.content}
-        showsVerticalScrollIndicator={false}
+        contentContainerStyle={[styles.content, { paddingTop: insets.top + 8, paddingBottom: 240 }]}
+        keyboardShouldPersistTaps="handled"
+        refreshControl={<RefreshControl refreshing={loading} onRefresh={refresh} tintColor={p.muted} />}
       >
-        {/* Header */}
         <View style={styles.header}>
-          <View>
-            <Text style={[styles.greeting, { color: isDark ? '#55557a' : '#c09070' }]}>
-              Good {getTimeOfDay()} 👋
-            </Text>
-            <Text style={[styles.appName, { color: isDark ? '#f0f0ff' : '#1a0800' }]}>
-              Quidd
-            </Text>
+          <Pressable accessibilityRole="button" accessibilityLabel="Menu" onPress={() => setMenuOpen(true)} style={[styles.round, { backgroundColor: p.pill }]}>
+            <Feather name="menu" size={18} color={p.ink} />
+          </Pressable>
+          <View style={[styles.monthPill, { backgroundColor: p.pill }]}>
+            <Text style={[styles.monthText, { color: p.ink }]}>{MONTHS[month - 1]}</Text>
+            <Text style={[type.secondary, { color: p.muted }]}> · {daysLeft} {daysLeft === 1 ? 'day' : 'days'} left</Text>
           </View>
-          <Pressable
-            onPress={() => router.push('/(tabs)/settings')}
-            style={[styles.avatarBtn, { backgroundColor: isDark ? '#13132b' : '#fff', borderColor: isDark ? 'rgba(255,255,255,0.08)' : 'rgba(180,100,0,0.12)' }]}
-          >
-            <Ionicons name="person" size={18} color={isDark ? '#9090bb' : '#7a4a2a'} />
+          <Pressable accessibilityRole="button" accessibilityLabel="Settings" onPress={() => router.push('/settings')} style={[styles.round, { backgroundColor: p.pill }]}>
+            <Text style={[styles.monthText, { color: p.ink }]}>{initial}</Text>
           </Pressable>
         </View>
 
-        {/* Month selector + total card */}
-        <View style={[styles.totalCard, { backgroundColor: isDark ? '#13132b' : '#ffffff', borderColor: isDark ? 'rgba(255,110,199,0.2)' : 'rgba(255,107,107,0.15)' }]}>
-          {/* Month nav */}
-          <View style={styles.monthRow}>
-            <Pressable onPress={goToPrevMonth} style={styles.monthBtn}>
-              <Ionicons name="chevron-back" size={16} color={isDark ? '#9090bb' : '#7a4a2a'} />
-            </Pressable>
-            <Text style={[styles.monthLabel, { color: isDark ? '#9090bb' : '#7a4a2a' }]}>
-              {monthLabel}
-            </Text>
-            <Pressable onPress={goToNextMonth} style={styles.monthBtn}>
-              <Ionicons name="chevron-forward" size={16} color={isDark ? '#9090bb' : '#7a4a2a'} />
-            </Pressable>
-          </View>
-
-          <Text style={[styles.totalLabel, { color: isDark ? '#55557a' : '#c09070' }]}>
-            Total spent
-          </Text>
-
-          {loading ? (
-            <ActivityIndicator color={isDark ? '#ff6ec7' : '#ff6b6b'} style={{ marginVertical: 12 }} />
-          ) : (
-            <AnimatedAmount amount={spent} isDark={isDark} />
-          )}
-
-          {/* Divider */}
-          <View style={[styles.divider, { backgroundColor: isDark ? 'rgba(255,255,255,0.06)' : 'rgba(180,100,0,0.08)' }]} />
-
-          {/* Quick add button */}
-          <Pressable
-            onPress={() => router.push('/(tabs)/add')}
-            style={[styles.quickAdd, { backgroundColor: isDark ? '#ff6ec7' : '#ff6b6b' }]}
-          >
-            <Ionicons name="add" size={16} color="#fff" />
-            <Text style={styles.quickAddText}>Log expense</Text>
-          </Pressable>
-        </View>
-
-        {/* AI Tip */}
-        {aiTip && (
-          <View style={[styles.tipCard, { backgroundColor: isDark ? '#13132b' : '#ffffff', borderColor: isDark ? 'rgba(199,125,255,0.25)' : 'rgba(204,93,232,0.2)' }]}>
-            <View style={styles.tipHeader}>
-              <Ionicons name="sparkles" size={14} color={isDark ? '#c77dff' : '#cc5de8'} />
-              <Text style={[styles.tipLabel, { color: isDark ? '#c77dff' : '#cc5de8' }]}>
-                Quiddy says
+        {!profileLoaded ? (
+          <ActivityIndicator color={p.muted} style={{ marginTop: 80 }} />
+        ) : !hasPlan ? (
+          <SetupCard p={p} onSave={saveMonthPlan} />
+        ) : (
+          <>
+            <View style={styles.hero}>
+              <Text style={[type.body, { color: p.body }]}>
+                {hero < 0 ? 'Over today by' : 'You can spend today'}
+              </Text>
+              <View style={styles.heroRow}>
+                <Text style={[type.display, { color: p.hero }]}>{inr(Math.abs(hero))}</Text>
+                {draft && <Text style={[styles.struck, { color: p.muted }]}>{inr(leftToday)}</Text>}
+              </View>
+              <Text style={[type.secondary, { color: p.body }]}>
+                {draft
+                  ? `after ${draft.description} · ${inr(draft.amount)}`
+                  : `of ${inr(fromMinor(now.dailyAllowance))} · ${inr(fromMinor(now.remaining))} left this month`}
               </Text>
             </View>
-            <Text style={[styles.tipText, { color: isDark ? '#9090bb' : '#7a4a2a' }]}>
-              {aiTip}
-            </Text>
-          </View>
-        )}
 
-        {/* Recent transactions */}
-        <View style={styles.section}>
-          <View style={styles.sectionHeader}>
-            <Text style={[styles.sectionTitle, { color: isDark ? '#f0f0ff' : '#1a0800' }]}>
-              Recent
-            </Text>
-            <Pressable onPress={() => router.push('/(tabs)/transactions')}>
-              <Text style={[styles.seeAll, { color: isDark ? '#ff6ec7' : '#ff6b6b' }]}>
-                See all
-              </Text>
-            </Pressable>
-          </View>
+            <MonthCard
+              p={p}
+              bars={chart.bars}
+              aheadBefore={chart.aheadBefore}
+              aheadAfter={chart.aheadAfter}
+              todayDraft={chart.todayDraft}
+              considering={considering > 0}
+              todayLabel={draft ? `Today +${inr(draft.amount)}` : 'Today'}
+            />
 
-          {loading && recentExpenses.length === 0 ? (
-            <ActivityIndicator color={isDark ? '#ff6ec7' : '#ff6b6b'} />
-          ) : recentExpenses.length === 0 ? (
-            <View style={[styles.emptyState, { borderColor: isDark ? 'rgba(255,255,255,0.06)' : 'rgba(180,100,0,0.08)' }]}>
-              <Text style={styles.emptyEmoji}>💸</Text>
-              <Text style={[styles.emptyText, { color: isDark ? '#55557a' : '#c09070' }]}>
-                No expenses yet this month
-              </Text>
-              <Pressable onPress={() => router.push('/(tabs)/add')}>
-                <Text style={[styles.emptyAction, { color: isDark ? '#ff6ec7' : '#ff6b6b' }]}>
-                  Log your first one →
-                </Text>
-              </Pressable>
-            </View>
-          ) : (
-            recentExpenses.map((expense, i) => (
-              <ExpenseCard
-                key={expense.id}
-                expense={expense}
-                index={i}
-                currency="₹"
+            {!draft && (
+              <AffordSection
+                p={p}
+                amounts={AMOUNTS}
+                selected={picked}
+                onSelect={setPicked}
+                result={picked ? afford : null}
               />
-            ))
-          )}
-        </View>
-
-        <View style={{ height: 32 }} />
+            )}
+            {draft && afford && (
+              <View style={{ gap: 2, paddingHorizontal: 2 }}>
+                <Text style={[type.title, { color: p.accent }]}>{afford.verdict}</Text>
+                <Text style={[type.body, { color: p.body }]}>{afford.consequence}</Text>
+              </View>
+            )}
+            {error && <Text style={[type.secondary, { color: p.accent }]}>{error}</Text>}
+          </>
+        )}
       </ScrollView>
+
+      {hasPlan && (
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          style={[styles.bottom, { paddingBottom: Math.max(insets.bottom, 12) + 8 }]}
+          pointerEvents="box-none"
+        >
+          {draft && (
+            <DraftCard
+              p={p}
+              description={draft.description}
+              amount={draft.amount}
+              category={category}
+              suggested={draft.confident && !categoryOverride}
+              onCategory={setCategoryOverride}
+            />
+          )}
+          {saveError && <Text style={[type.secondary, { color: p.accent, paddingHorizontal: 8 }]}>{saveError}</Text>}
+          <Composer p={p} value={text} onChange={onText} canSave={!!draft} saving={saving} onSave={save} />
+        </KeyboardAvoidingView>
+      )}
+
+      <HomeMenu p={p} open={menuOpen} onClose={() => setMenuOpen(false)} />
     </View>
   );
 }
 
-function getTimeOfDay(): string {
-  const h = new Date().getHours();
-  if (h < 12) return 'morning';
-  if (h < 17) return 'afternoon';
-  return 'evening';
-}
-
 const styles = StyleSheet.create({
-  root: {
-    flex: 1,
-  },
-  scroll: {
-    flex: 1,
-  },
-  content: {
-    paddingHorizontal: 20,
-    paddingTop: 60,
-    paddingBottom: 20,
-  },
-  header: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'flex-start',
-    marginBottom: 24,
-  },
-  greeting: {
-    fontSize: 13,
-    fontWeight: '500',
-    marginBottom: 2,
-  },
-  appName: {
-    fontSize: 28,
-    fontWeight: '700',
-    letterSpacing: -0.5,
-  },
-  avatarBtn: {
-    width: 38,
-    height: 38,
-    borderRadius: 12,
-    borderWidth: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  totalCard: {
-    borderRadius: 20,
-    borderWidth: 1.5,
-    padding: 20,
-    marginBottom: 14,
-  },
-  monthRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    marginBottom: 12,
-  },
-  monthBtn: {
-    padding: 4,
-  },
-  monthLabel: {
-    fontSize: 13,
-    fontWeight: '500',
-  },
-  totalLabel: {
-    fontSize: 12,
-    fontWeight: '500',
-    letterSpacing: 0.5,
-    textTransform: 'uppercase',
-    marginBottom: 4,
-  },
-  totalAmount: {
-    fontSize: 40,
-    fontWeight: '700',
-    letterSpacing: -1,
-    marginBottom: 16,
-  },
-  divider: {
-    height: 1,
-    marginBottom: 16,
-  },
-  quickAdd: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 6,
-    paddingVertical: 12,
-    borderRadius: 12,
-  },
-  quickAddText: {
-    color: '#fff',
-    fontSize: 14,
-    fontWeight: '600',
-  },
-  tipCard: {
-    borderRadius: 16,
-    borderWidth: 1.5,
-    padding: 14,
-    marginBottom: 24,
-    gap: 6,
-  },
-  tipHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-  },
-  tipLabel: {
-    fontSize: 11,
-    fontWeight: '600',
-    letterSpacing: 0.5,
-    textTransform: 'uppercase',
-  },
-  tipText: {
-    fontSize: 13,
-    lineHeight: 20,
-  },
-  section: {
-    gap: 0,
-  },
-  sectionHeader: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: 12,
-  },
-  sectionTitle: {
-    fontSize: 17,
-    fontWeight: '600',
-  },
-  seeAll: {
-    fontSize: 13,
-    fontWeight: '500',
-  },
-  emptyState: {
-    borderWidth: 1,
-    borderStyle: 'dashed',
-    borderRadius: 16,
-    padding: 32,
-    alignItems: 'center',
-    gap: 8,
-  },
-  emptyEmoji: {
-    fontSize: 32,
-    marginBottom: 4,
-  },
-  emptyText: {
-    fontSize: 14,
-    fontWeight: '500',
-  },
-  emptyAction: {
-    fontSize: 13,
-    fontWeight: '600',
-  },
+  screen: { flex: 1 },
+  content: { paddingHorizontal: 18, gap: 24 },
+  header: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
+  round: { width: 44, height: 44, borderRadius: 22, alignItems: 'center', justifyContent: 'center' },
+  monthPill: { height: 40, paddingHorizontal: 16, borderRadius: 20, flexDirection: 'row', alignItems: 'center' },
+  monthText: { fontSize: 14, fontFamily: font.semibold },
+  hero: { gap: 4, paddingHorizontal: 4, paddingTop: 8 },
+  heroRow: { flexDirection: 'row', alignItems: 'baseline', gap: 10 },
+  struck: { fontSize: 18, lineHeight: 24, fontFamily: font.medium, textDecorationLine: 'line-through' },
+  bottom: { position: 'absolute', left: 16, right: 16, bottom: 0, gap: 10 },
 });

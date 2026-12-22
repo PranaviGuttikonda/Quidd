@@ -1,6 +1,7 @@
-import { Tabs } from 'expo-router';
+import { Redirect, Tabs } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { useIsDark } from '@/hooks/useTheme';
+import { useAuthStore } from '@/store/useAuthStore';
 
 type IoniconsName = React.ComponentProps<typeof Ionicons>['name'];
 
@@ -14,6 +15,11 @@ const tabs: { name: string; title: string; icon: IoniconsName }[] = [
 
 export default function TabLayout() {
   const isDark = useIsDark();
+  const session = useAuthStore((s) => s.session);
+  const initialized = useAuthStore((s) => s.initialized);
+
+  if (!initialized) return null;
+  if (!session) return <Redirect href="/login" />;
 
   return (
     <Tabs
@@ -34,6 +40,8 @@ export default function TabLayout() {
           name={tab.name}
           options={{
             title: tab.title,
+            // Home has its own menu and input pill, so it hides the tab bar.
+            ...(tab.name === 'index' ? { tabBarStyle: { display: 'none' as const } } : {}),
             tabBarIcon: ({ color, size }) => (
               <Ionicons name={tab.icon} size={size} color={color} />
             ),
